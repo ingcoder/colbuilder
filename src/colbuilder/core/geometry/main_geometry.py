@@ -393,12 +393,20 @@ class GeometryService:
 
                 geometry_only_system = copy.deepcopy(system)
 
-                # Only write geometry-only PDB if no mixing or replacement will follow
-                if not (temp_config.mix_bool or temp_config.replace_bool):
+                # A plain geometry build normally returns here, but an explicit
+                # auto-fix request must continue through the unpaired-crosslink
+                # scan below. Otherwise patched AGS/LGX residues can survive at a
+                # finite-fibril boundary after their partner has been cropped out.
+                if not (
+                    temp_config.mix_bool
+                    or temp_config.replace_bool
+                    or getattr(temp_config, "auto_fix_unpaired", False)
+                ):
                     output_prefix = temp_config.output or temp_config.species
                     output_pdb_path = geometry_dir / f"{output_prefix}.pdb"
 
                     import logging
+
                     original_level = LOG.level
                     try:
                         LOG.setLevel(logging.ERROR)  # Suppress non-error messages
@@ -990,4 +998,3 @@ def _is_pdb_file(file_path: str) -> bool:
             return first_line.startswith(("ATOM", "CRYST1", "HETATM"))
     except Exception:
         return False
-    

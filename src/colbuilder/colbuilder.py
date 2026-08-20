@@ -89,7 +89,6 @@ def print_version(ctx: click.Context, param: click.Parameter, value: bool) -> No
     ctx.exit()
 
 
-from colbuilder.core.sequence.main_sequence import build_sequence
 from colbuilder.core.geometry.main_geometry import build_geometry_anywhere
 from colbuilder.core.topology.main_topology import build_topology
 
@@ -202,6 +201,11 @@ async def run_sequence_generation(config: ColbuilderConfig) -> Tuple[Optional[Pa
         SequenceGenerationError: If sequence generation fails
     """
     try:
+        # MODELLER is licensed separately and is only needed for sequence
+        # generation. Import it lazily so geometry/topology workflows that start
+        # from an existing PDB do not require a MODELLER installation or key.
+        from colbuilder.core.sequence.main_sequence import build_sequence
+
         LOG.subsection("Generating Sequence")
         return await build_sequence(config)
     except Exception as e:
