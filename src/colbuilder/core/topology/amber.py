@@ -12,7 +12,7 @@ from pathlib import Path
 import asyncio
 import numpy as np
 from colorama import Fore, Style
-from typing import List, Any, Optional, Dict, Union, Tuple, Set
+from typing import List, Optional, Dict, Union, Tuple, Set
 import re
 
 from colbuilder.core.geometry.system import System
@@ -337,8 +337,16 @@ class Amber:
         return False
 
     def parse_topology_sections(self, itp_file: str) -> Dict[str, List[List[int]]]:
-        """Parse existing topology to get bonds, angles, and dihedrals."""
-        topology = {'bonds': [], 'angles': [], 'dihedrals': []}
+        """Parse existing bonded topology, including scaled 1-4 pairs."""
+        # Pairs must be tracked with the bonded graph so a post-pdb2gmx crosslink
+        # can add missing Amber 1-4 interactions without duplicating existing ones.
+        topology = {
+            'bonds': [],
+            'pairs': [],
+            'angles': [],
+            'dihedrals': [],
+            'proper_dihedrals': [],
+        }
         
         try:
             with open(itp_file, 'r') as f:
@@ -356,6 +364,10 @@ class Amber:
                 
             if line.startswith('[ bonds ]'):
                 current_section = 'bonds'
+            elif line.startswith('[ pairs ]'):
+                # The first two columns identify a scaled 1-4 pair; later columns
+                # contain the function and optional explicit parameters.
+                current_section = 'pairs'
             elif line.startswith('[ angles ]'):
                 current_section = 'angles'
             elif line.startswith('[ dihedrals ]'):
@@ -367,10 +379,17 @@ class Amber:
                 try:
                     if len(parts) >= 3 and current_section == 'bonds':
                         topology['bonds'].append([int(parts[0]), int(parts[1])])
+                    elif len(parts) >= 3 and current_section == 'pairs':
+                        topology['pairs'].append([int(parts[0]), int(parts[1])])
                     elif len(parts) >= 4 and current_section == 'angles':
                         topology['angles'].append([int(parts[0]), int(parts[1]), int(parts[2])])
                     elif len(parts) >= 5 and current_section == 'dihedrals':
-                        topology['dihedrals'].append([int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3])])
+                        dihedral = [int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3])]
+                        topology['dihedrals'].append(dihedral)
+                        # Only an existing proper can suppress a generated proper;
+                        # an improper may legitimately use the same four atoms.
+                        if int(parts[4]) in {1, 3, 5, 8, 9}:
+                            topology['proper_dihedrals'].append(dihedral)
                 except (ValueError, IndexError):
                     continue
         
@@ -391,68 +410,80 @@ class Amber:
         return graph
 
     def generate_crosslink_angles(self, crosslink_bonds: List[Tuple[int, int]], connectivity: Dict[int, Set[int]]) -> List[Tuple[int, int, int]]:
-        """Generate angles involving crosslink bonds."""
-        angles = []
+        """Generate every bond-graph angle containing a new crosslink bond."""
+        # Canonical tuples make output deterministic and prevent reverse duplicates.
+        angles: Set[Tuple[int, int, int]] = set()
+
+        def add_angle(angle: Tuple[int, int, int]) -> None:
+            angles.add(min(angle, tuple(reversed(angle))))
         
         for atom1, atom2 in crosslink_bonds:
             if atom1 in connectivity:
                 for x in connectivity[atom1]:
                     if x != atom2:
-                        angles.append((x, atom1, atom2))
+                        add_angle((x, atom1, atom2))
             
             if atom2 in connectivity:
                 for y in connectivity[atom2]:
                     if y != atom1:
-                        angles.append((atom1, atom2, y))
+                        add_angle((atom1, atom2, y))
         
-        return angles
+        return sorted(angles)
 
     def generate_crosslink_dihedrals(self, crosslink_bonds: List[Tuple[int, int]], connectivity: Dict[int, Set[int]]) -> List[Tuple[int, int, int, int]]:
-        """Generate dihedrals involving crosslink bonds."""
-        dihedrals = []
+        """Generate every simple four-atom path containing a crosslink bond."""
+        # A new bond can be the central or either terminal edge of a proper
+        # dihedral; the former implementation generated only the central case.
+        dihedrals: Set[Tuple[int, int, int, int]] = set()
+
+        def add_dihedral(dihedral: Tuple[int, int, int, int]) -> None:
+            # Ring closures can revisit an atom, but a proper dihedral requires
+            # four distinct atoms and is equivalent to its reverse ordering.
+            if len(set(dihedral)) == 4:
+                dihedrals.add(min(dihedral, tuple(reversed(dihedral))))
         
         for atom1, atom2 in crosslink_bonds:
             if atom1 in connectivity and atom2 in connectivity:
-                for x in connectivity[atom1]:
+                for x in sorted(connectivity[atom1]):
                     if x != atom2:
-                        for y in connectivity[atom2]:
+                        for y in sorted(connectivity[atom2]):
                             if y != atom1 and y != x:
-                                dihedrals.append((x, atom1, atom2, y))
+                                add_dihedral((x, atom1, atom2, y))
+
+                        # Include paths where the new bond is the final edge.
+                        for outer in sorted(connectivity.get(x, set())):
+                            if outer != atom1:
+                                add_dihedral((outer, x, atom1, atom2))
+
+                for y in sorted(connectivity[atom2]):
+                    if y != atom1:
+                        # Include paths where the new bond is the first edge.
+                        for outer in sorted(connectivity.get(y, set())):
+                            if outer != atom2:
+                                add_dihedral((atom1, atom2, y, outer))
         
-        return dihedrals
+        return sorted(dihedrals)
 
-    def _is_backbone_atom(self, atom_name: str) -> bool:
-        """Check if an atom is a backbone atom."""
-        return atom_name in ('N', 'CA', 'C', 'O', 'H')
+    def generate_crosslink_pairs(
+        self,
+        crosslink_dihedrals: List[Tuple[int, int, int, int]],
+        connectivity: Dict[int, Set[int]],
+    ) -> List[Tuple[int, int]]:
+        """Generate Amber scaled 1-4 pairs introduced by crosslink paths."""
+        # GROMACS/Amber retains scaled H-H 1-4 interactions as well as heavy-atom
+        # pairs, so every unique three-bond endpoint pair must be considered.
+        pairs: Set[Tuple[int, int]] = set()
+        for atom1, _, _, atom4 in crosslink_dihedrals:
+            # A ring can make the same endpoints only one or two bonds apart;
+            # those shorter graph relationships must not receive a 1-4 pair.
+            if atom4 in connectivity.get(atom1, set()):
+                continue
+            if any(atom4 in connectivity.get(mid, set()) for mid in connectivity.get(atom1, set())):
+                continue
 
-    def _get_atom_name_by_index(self, itp_file: str, atom_index: int) -> Optional[str]:
-        """Get atom name by its index from the topology file."""
-        try:
-            with open(itp_file, 'r') as f:
-                lines = f.readlines()
-            
-            atoms_section = False
-            for line in lines:
-                if line.strip().startswith('[ atoms ]'):
-                    atoms_section = True
-                    continue
-                elif atoms_section and line.strip().startswith('['):
-                    break
-                elif atoms_section and not line.strip().startswith(';') and line.strip():
-                    parts = line.split()
-                    if len(parts) >= 5 and int(parts[0]) == atom_index:
-                        return parts[4]
-        except Exception:
-            pass
-        return None
+            pairs.add(tuple(sorted((atom1, atom4))))
 
-    def _dihedral_involves_backbone(self, itp_file: str, dihedral: Tuple[int, int, int, int]) -> bool:
-        """Check if a dihedral involves any backbone atoms."""
-        for atom_idx in dihedral:
-            atom_name = self._get_atom_name_by_index(itp_file, atom_idx)
-            if atom_name and self._is_backbone_atom(atom_name):
-                return True
-        return False
+        return sorted(pairs)
 
     def add_crosslink_topology_to_itp(
         self,
@@ -460,7 +491,7 @@ class Amber:
         crosslink_pairs: List[Tuple[Crosslink, Crosslink]],
         merged_pdb_file: str
     ) -> None:
-        """Add complete crosslink topology (bonds, angles, dihedrals) to an existing ITP file."""
+        """Add complete crosslink bonds, angles, proper dihedrals, and pairs."""
         if not crosslink_pairs:
             return
 
@@ -469,16 +500,16 @@ class Amber:
         try:
             mapped_pairs = self.find_atom_indices_for_crosslinks(itp_file, crosslink_pairs, merged_pdb_file)
 
-            # Surface mapping failures: a dropped pair means NO bond and NO
-            # exclusions for that crosslink -> close contacts that crash MD.
+            # Surface mapping failures because a dropped marker cannot receive
+            # any of the graph-derived junction terms required for stable MD.
             total = len(crosslink_pairs)
             n_mapped = len(mapped_pairs)
             if n_mapped < total:
                 LOG.error(
                     f"Crosslink mapping incomplete in {os.path.basename(itp_file)}: "
                     f"{n_mapped}/{total} pair(s) mapped, {total - n_mapped} dropped. "
-                    f"Dropped crosslinks get no bond and no exclusions (likely clashes "
-                    f"during equilibration). Check residue/atom-name coverage in "
+                    f"Dropped crosslinks get no complete bonded junction (likely "
+                    f"instability during equilibration). Check atom-name coverage in "
                     f"_is_crosslink_atom and the 5 A marker cutoff."
                 )
 
@@ -508,20 +539,22 @@ class Amber:
 
             self._add_crosslink_bonds(itp_file, valid_bond_data)
 
-            try:
-                self._add_crosslink_angles_and_dihedrals(itp_file, valid_bond_data)
-            except Exception as e:
-                LOG.warning(f"Failed to add angles/dihedrals, but bonds were added successfully: {str(e)}")
-
-            try:
-                self._add_crosslink_exclusions(itp_file, valid_bond_data)
-            except Exception as e:
-                LOG.warning(f"Failed to add crosslink exclusions, bonds/angles still added: {str(e)}")
+            # Treat the complete graph-derived junction as mandatory: continuing
+            # with a bond-only topology produces an unsafe, partially defined model.
+            self._add_crosslink_bonded_terms(itp_file, valid_bond_data)
 
             LOG.debug(f"    Successfully added crosslink topology to {itp_file}")
 
         except Exception as e:
             LOG.error(f"Failed to add crosslink topology to {itp_file}: {str(e)}")
+            # Surface topology failures to the pipeline instead of silently writing
+            # files that can compile but fail later during minimization or LINCS.
+            raise TopologyGenerationError(
+                message=f"Failed to add complete crosslink topology to {itp_file}",
+                original_error=e,
+                error_code="TOP_ERR_001",
+                context={"itp_file": itp_file},
+            ) from e
 
     def _add_crosslink_bonds(self, itp_file: str, valid_bond_data: List[Dict]) -> None:
         """Add crosslink bonds using standard GROMACS format."""
@@ -593,14 +626,17 @@ class Amber:
         valid_bond_data: List[Dict],
         cutoff: float = 4.5,
     ) -> None:
-        """Write explicit [ exclusions ] between each pair of crosslinked residues.
+        """Legacy Cartesian exclusion writer retained for compatibility only.
+
+        This method is intentionally no longer called by topology generation;
+        complete bonded terms and scaled 1-4 pairs are now derived from the graph.
 
         nrexcl=3 only excludes atoms within 3 bonds along the bond graph. Covalently
         joining two residues (e.g. HLKNL: L4Y CE - L5Y NZ) brings several heavy atoms
         into close contact that are more than 3 bonds apart through the new bond, so
-        they are NOT auto-excluded and clash during equilibration. Here we exclude all
-        atom pairs between the two joined residues that lie within `cutoff` Angstrom
-        (falling back to excluding every inter-residue pair if no coordinates exist).
+        they are NOT auto-excluded and can clash during equilibration. The legacy
+        implementation excludes atom pairs within `cutoff` Angstrom and falls back
+        to every inter-residue pair if matching coordinates are unavailable.
         """
         if not valid_bond_data:
             return
@@ -727,8 +763,8 @@ class Amber:
                 out.append((i, j, k, l))
         return out
 
-    def _add_crosslink_angles_and_dihedrals(self, itp_file: str, valid_bond_data: List[Dict]) -> None:
-        """Add angles/dihedrals around crosslink bonds."""
+    def _add_crosslink_bonded_terms(self, itp_file: str, valid_bond_data: List[Dict]) -> None:
+        """Add complete graph-derived angles, dihedrals, and Amber 1-4 pairs."""
         try:
             existing_topology = self.parse_topology_sections(itp_file)
 
@@ -738,7 +774,6 @@ class Amber:
 
             as_bond = lambda a, b: (a, b) if a < b else (b, a)
             bond_set: Set[Tuple[int, int]] = {as_bond(a, b) for (a, b) in all_bonds}
-            xlink_set: Set[Tuple[int, int]] = {as_bond(a, b) for (a, b) in crosslink_bonds}
 
             connectivity = self.build_connectivity_graph(all_bonds)
 
@@ -748,80 +783,43 @@ class Amber:
             angles_seq = self._filter_angles_by_bonds(proposed_angles, bond_set)
             diheds_seq = self._filter_dihedrals_by_bonds(proposed_dihedrals, bond_set)
 
-            atom_info: Dict[int, Dict[str, Any]] = {}
-            with open(itp_file, "r") as f:
-                lines = f.readlines()
-            atoms_section = False
-            for line in lines:
-                s = line.strip()
-                if s.startswith("[ atoms ]"):
-                    atoms_section = True
-                    continue
-                if atoms_section and s.startswith("["):
-                    break
-                if atoms_section and s and not s.startswith(";"):
-                    parts = s.split()
-                    if len(parts) >= 8:
-                        idx = int(parts[0])
-                        atom_info[idx] = {
-                            "name": parts[4],
-                            "resid": int(parts[2]),
-                            "resname": parts[3],
-                        }
+            # Preserve hydrogen-containing and terminal-edge paths because the
+            # published capped AGE topology contains both classes of terms.
+            proposed_pairs = self.generate_crosslink_pairs(
+                diheds_seq,
+                connectivity,
+            )
 
-            def is_H(i: int) -> bool:
-                return atom_info.get(i, {}).get("name", "").startswith("H")
+            # Canonical comparison prevents reverse-order duplicates already emitted
+            # by pdb2gmx or by another crosslink sharing part of the same graph.
+            canonical = lambda term: min(tuple(term), tuple(reversed(term)))
+            existing_angles = {canonical(angle) for angle in existing_topology["angles"]}
+            existing_diheds = {
+                canonical(dihedral)
+                for dihedral in existing_topology["proper_dihedrals"]
+            }
+            existing_pairs = {tuple(sorted(pair)) for pair in existing_topology["pairs"]}
 
-            def same_res(i: int, j: int) -> bool:
-                ai, aj = atom_info.get(i), atom_info.get(j)
-                return bool(ai and aj and ai["resid"] == aj["resid"] and ai["resname"] == aj["resname"])
-
-            # Angles: only keep if the middle pair is the crosslink bond and the outer atom
-            # is in the same residue as its adjacent crosslink atom (and heavy).
-            filtered_angles: List[Tuple[int, int, int]] = []
-            for i, j, k in angles_seq:
-                jk_is_xlink = as_bond(j, k) in xlink_set
-                ij_is_xlink = as_bond(i, j) in xlink_set
-                if jk_is_xlink:
-                    # angle (i, j=atom1, k=atom2): i must belong to j's residue; i,k must be heavy
-                    if not is_H(i) and not is_H(k) and same_res(i, j):
-                        filtered_angles.append((i, j, k))
-                elif ij_is_xlink:
-                    # angle (i=atom1, j=atom2, k): k must belong to j's residue; i,k heavy
-                    if not is_H(i) and not is_H(k) and same_res(k, j):
-                        filtered_angles.append((i, j, k))
-                # else: angle doesn't center on crosslink bond (shouldn't happen from our generator)
-
-            # Dihedrals: must be (i, j, k, l) with (j,k) the crosslink bond,
-            # i in j's residue, l in k's residue, all heavy for robustness.
-            filtered_diheds: List[Tuple[int, int, int, int]] = []
-            for i, j, k, l in diheds_seq:
-                if as_bond(j, k) not in xlink_set:
-                    continue
-                if is_H(i) or is_H(j) or is_H(k) or is_H(l):
-                    continue
-                if not (same_res(i, j) and same_res(k, l)):
-                    continue
-                filtered_diheds.append((i, j, k, l))
-
-            # Remove duplicates
-            existing_angles = set(tuple(a) for a in existing_topology["angles"])
-            existing_diheds = set(tuple(d) for d in existing_topology["dihedrals"])
-
-            def unique_new(seq, existing):
+            def unique_new(seq, existing, canonicalize):
                 out = []
                 seen = set()
                 for t in seq:
-                    if t in existing or t in seen:
+                    key = canonicalize(t)
+                    if key in existing or key in seen:
                         continue
-                    seen.add(t)
-                    out.append(t)
+                    seen.add(key)
+                    out.append(key)
                 return out
 
-            crosslink_angles = unique_new(filtered_angles, existing_angles)
-            crosslink_dihedrals = unique_new(filtered_diheds, existing_diheds)
+            crosslink_angles = unique_new(angles_seq, existing_angles, canonical)
+            crosslink_dihedrals = unique_new(diheds_seq, existing_diheds, canonical)
+            crosslink_pairs = unique_new(
+                proposed_pairs,
+                existing_pairs,
+                lambda pair: tuple(sorted(pair)),
+            )
 
-            if not (crosslink_angles or crosslink_dihedrals):
+            if not (crosslink_angles or crosslink_dihedrals or crosslink_pairs):
                 return
 
             with open(itp_file, 'r') as f:
@@ -831,12 +829,59 @@ class Amber:
                 lines = self._add_angles_to_lines(lines, crosslink_angles)
             if crosslink_dihedrals:
                 lines = self._add_dihedrals_to_lines(lines, crosslink_dihedrals)
+            if crosslink_pairs:
+                # Scaled 1-4 pairs replace the former Cartesian exclusion workaround
+                # and keep the Hamiltonian tied only to immutable bond connectivity.
+                lines = self._add_pairs_to_lines(lines, crosslink_pairs)
 
             with open(itp_file, 'w') as f:
                 f.writelines(lines)
 
         except Exception as e:
-            LOG.warning(f"Could not add angles/dihedrals: {str(e)}")
+            # Let the required-term failure reach add_crosslink_topology_to_itp,
+            # which aborts rather than leaving a bond-only topology on disk.
+            raise RuntimeError(f"Could not add complete crosslink terms: {str(e)}") from e
+
+    def _add_pairs_to_lines(
+        self,
+        lines: List[str],
+        crosslink_pairs: List[Tuple[int, int]],
+    ) -> List[str]:
+        """Add graph-derived Amber scaled 1-4 pairs to topology lines."""
+        if not crosslink_pairs:
+            return lines
+
+        pairs_section_start = -1
+        pairs_section_end = -1
+        for i, line in enumerate(lines):
+            if line.strip().startswith('[ pairs ]'):
+                pairs_section_start = i
+            elif pairs_section_start >= 0 and line.strip().startswith('['):
+                pairs_section_end = i
+                break
+
+        if pairs_section_start >= 0:
+            insert_pos = pairs_section_end if pairs_section_end >= 0 else len(lines)
+            # Keep the generated terms inside the existing section but after its
+            # current content so the original pdb2gmx ordering remains unchanged.
+            while insert_pos > pairs_section_start + 1 and not lines[insert_pos - 1].strip():
+                insert_pos -= 1
+        else:
+            # A minimal or hand-written ITP may lack [ pairs ]; place the new
+            # section directly after bonds, matching normal pdb2gmx topology order.
+            insert_pos = self._find_section_end(lines, '[ bonds ]')
+            lines.insert(insert_pos, '\n[ pairs ]\n')
+            lines.insert(insert_pos + 1, ';  ai    aj funct\n')
+            insert_pos += 2
+
+        pair_entries = [
+            '; Crosslink graph-derived 1-4 pairs\n',
+            *(f"{atom1} {atom4}     1\n" for atom1, atom4 in crosslink_pairs),
+        ]
+        for entry in reversed(pair_entries):
+            lines.insert(insert_pos, entry)
+
+        return lines
 
     def _add_angles_to_lines(self, lines: List[str], crosslink_angles: List[Tuple[int, int, int]]) -> List[str]:
         """Add crosslink angles using standard GROMACS format."""
@@ -889,13 +934,9 @@ class Amber:
         return lines
 
     def _add_dihedrals_to_lines(self, lines: List[str], crosslink_dihedrals: List[Tuple[int, int, int, int]]) -> List[str]:
-        """Add crosslink dihedrals; if type 4 is selected, append fixed params 105.4 0.75 1."""
+        """Add graph-path crosslink dihedrals as Amber proper function 9."""
         if not crosslink_dihedrals:
             return lines
-
-        temp_itp_file = "temp_for_backbone_check.itp"
-        with open(temp_itp_file, 'w') as f:
-            f.writelines(lines)
 
         dihedrals_section_start = -1
         dihedrals_section_end = -1
@@ -925,11 +966,9 @@ class Amber:
         dihedral_entries = []
         dihedral_entries.append("; Crosslink dihedrals\n")
         for a, b, c, d in crosslink_dihedrals:
-            dihedral_type = 4 if self._dihedral_involves_backbone(temp_itp_file, (a, b, c, d)) else 9
-            if dihedral_type == 4:
-                dihedral_entries.append(f"{a} {b} {c} {d}     4    105.4       0.75       1\n")
-            else:
-                dihedral_entries.append(f"{a} {b} {c} {d}     9\n")
+            # A four-atom bonded path is a proper torsion even when it contains a
+            # backbone-named atom; function 4 is reserved for explicit impropers.
+            dihedral_entries.append(f"{a} {b} {c} {d}     9\n")
 
         for entry in reversed(dihedral_entries):
             lines.insert(insert_pos, entry)
@@ -938,11 +977,6 @@ class Amber:
             lines[final_pos].strip().startswith('[') and
             (final_pos == 0 or lines[final_pos - 1].strip())):
             lines.insert(final_pos, '\n')
-
-        try:
-            os.remove(temp_itp_file)
-        except Exception:
-            pass
 
         return lines
 
