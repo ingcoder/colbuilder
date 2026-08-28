@@ -1,4 +1,4 @@
-"""Regression tests for graph-derived Amber crosslink junction terms."""
+"""Regression tests for bond-derived Amber crosslink junction terms."""
 
 from pathlib import Path
 from types import SimpleNamespace
@@ -7,6 +7,8 @@ import unittest
 from unittest.mock import patch
 
 from colbuilder.core.topology.amber import Amber
+from colbuilder.core.topology.amber_bonded import BondedAmber, create_amber
+from colbuilder.core.utils.config import ColbuilderConfig
 
 
 # This 16-atom tree mirrors the published LGX-CE--AGS-NZ neighborhood:
@@ -79,7 +81,13 @@ def section_rows(text: str, section_name: str):
     return rows
 
 
-def write_synthetic_itp(path: Path) -> None:
+def write_synthetic_itp(
+    path: Path,
+    atom_definitions=ATOM_DEFINITIONS,
+    base_bonds=BASE_BONDS,
+    hydrogen_atoms=HYDROGEN_ATOMS,
+    extra_improper="1 4 5 6 4 105.4 0.75 1\n",
+) -> None:
     """Write a tiny pre-crosslink ITP with one colliding-coordinate adversary."""
     lines = [
         "[ moleculetype ]\n",
@@ -88,17 +96,17 @@ def write_synthetic_itp(path: Path) -> None:
         "[ atoms ]\n",
         "; nr type resnr residue atom cgnr charge mass\n",
     ]
-    for atom_index, (atom_type, resnr, residue, atom_name) in ATOM_DEFINITIONS.items():
+    for atom_index, (atom_type, resnr, residue, atom_name) in atom_definitions.items():
         # Masses are sufficient for parser-level integration; GROMACS coverage is
         # provided separately by the documented dynamic smoke test.
-        mass = 1.008 if atom_index in HYDROGEN_ATOMS else 12.01
+        mass = 1.008 if atom_index in hydrogen_atoms else 12.01
         lines.append(
             f"{atom_index:5d} {atom_type:>4s} {resnr:5d} {residue:>5s} "
             f"{atom_name:>5s} {atom_index:5d} 0.000000 {mass:.3f}\n"
         )
 
     lines.extend(["\n[ bonds ]\n", "; ai aj funct\n"])
-    lines.extend(f"{atom1} {atom2} 1\n" for atom1, atom2 in BASE_BONDS)
+    lines.extend(f"{atom1} {atom2} 1\n" for atom1, atom2 in base_bonds)
     lines.extend([
         "\n[ pairs ]\n",
         "; ai aj funct\n",
@@ -106,15 +114,15 @@ def write_synthetic_itp(path: Path) -> None:
         "; ai aj ak funct\n",
         "\n[ dihedrals ]\n",
         "; Existing improper must not suppress the matching proper torsion.\n",
-        "1 4 5 6 4 105.4 0.75 1\n",
+        extra_improper,
     ])
     path.write_text("".join(lines))
 
 
-def write_overlapping_gro(path: Path) -> None:
+def write_overlapping_gro(path: Path, atom_definitions=ATOM_DEFINITIONS) -> None:
     """Write identical coordinates that would trigger the removed cutoff logic."""
-    lines = ["Overlapping coordinates must not alter graph terms\n", "16\n"]
-    for atom_index, (_, resnr, residue, atom_name) in ATOM_DEFINITIONS.items():
+    lines = ["Overlapping coordinates must not alter bonded terms\n", f"{len(atom_definitions)}\n"]
+    for atom_index, (_, resnr, residue, atom_name) in atom_definitions.items():
         lines.append(
             f"{resnr:5d}{residue:<5.5s}{atom_name:>5.5s}{atom_index:5d}"
             "   0.000   0.000   0.000\n"
@@ -125,12 +133,41 @@ def write_overlapping_gro(path: Path) -> None:
 
 class AmberCrosslinkTopologyTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.amber = Amber()
+        self.amber = BondedAmber()
         self.graph = self.amber.build_connectivity_graph(
             BASE_BONDS + [CROSSLINK_BOND]
         )
 
-    def test_generates_complete_glucosepane_graph_terms(self) -> None:
+    def test_divalent_bonding_atoms_include_glucosepane_and_hlknl(self) -> None:
+        # BondedAmber reuses Amber atom recognition; both divalent chemistries
+        # must map CE/NZ onto the new intermolecular bond.
+        amber = Amber()
+        self.assertTrue(amber._is_crosslink_atom("CE", "LGX", "D"))
+        self.assertTrue(amber._is_crosslink_atom("NZ", "AGS", "D"))
+        self.assertTrue(amber._is_crosslink_atom("CE", "L4Y", "D"))
+        self.assertTrue(amber._is_crosslink_atom("NZ", "L5Y", "D"))
+
+    def test_implementation_selection_keeps_legacy_as_default(self) -> None:
+        legacy = create_amber(None, None)
+        self.assertIs(type(legacy), Amber)
+        self.assertFalse(hasattr(legacy, "generate_crosslink_pairs"))
+        self.assertIs(
+            type(create_amber(None, None, crosslink_terms="bonded")),
+            BondedAmber,
+        )
+        self.assertEqual(
+            ColbuilderConfig(species="rattus_norvegicus").amber_crosslink_terms,
+            "legacy",
+        )
+        self.assertEqual(
+            ColbuilderConfig(
+                species="rattus_norvegicus",
+                amber_crosslink_terms="bonded",
+            ).amber_crosslink_terms,
+            "bonded",
+        )
+
+    def test_generates_complete_glucosepane_bonded_terms(self) -> None:
         # The exact sets catch omitted H paths and cases with the crosslink at a
         # terminal rather than central position in the proper dihedral.
         angles = self.amber.generate_crosslink_angles([CROSSLINK_BOND], self.graph)
@@ -169,7 +206,7 @@ class AmberCrosslinkTopologyTests(unittest.TestCase):
 
         self.assertEqual(pairs, [(1, 4)])
 
-    def test_writer_is_graph_derived_and_emits_complete_terms(self) -> None:
+    def test_writer_is_bond_derived_and_emits_complete_terms(self) -> None:
         with TemporaryDirectory() as temporary_directory:
             itp_path = Path(temporary_directory) / "crosslink.itp"
             write_synthetic_itp(itp_path)
@@ -210,6 +247,91 @@ class AmberCrosslinkTopologyTests(unittest.TestCase):
             )
             self.assertTrue(all(row[2] == "1" for row in section_rows(output, "pairs")))
             self.assertTrue(all(row[3] == "1" for row in section_rows(output, "angles")))
+            self.assertNotIn("[ exclusions ]", output)
+
+    def test_writer_emits_terms_for_two_hlknl_bonds(self) -> None:
+        # An HLKNL component can contain two L4Y-CE--L5Y-NZ junctions. Each must
+        # receive its own bond-derived angles, propers, and 1-4 pairs.
+        offset = 16
+        second_bond = (CROSSLINK_BOND[0] + offset, CROSSLINK_BOND[1] + offset)
+        hlknl_atoms = {}
+        hydrogen_atoms = set(HYDROGEN_ATOMS)
+        for atom_index, (atom_type, resnr, residue, atom_name) in ATOM_DEFINITIONS.items():
+            first_residue = "L4Y" if residue == "LGX" else "L5Y"
+            hlknl_atoms[atom_index] = (atom_type, resnr, first_residue, atom_name)
+            second_residue = "L4Y" if residue == "LGX" else "L5Y"
+            hlknl_atoms[atom_index + offset] = (
+                atom_type,
+                resnr + 2,
+                second_residue,
+                atom_name,
+            )
+            if atom_index in HYDROGEN_ATOMS:
+                hydrogen_atoms.add(atom_index + offset)
+
+        base_bonds = list(BASE_BONDS) + [
+            (atom1 + offset, atom2 + offset) for atom1, atom2 in BASE_BONDS
+        ]
+        expected_angles = EXPECTED_ANGLES | {
+            tuple(atom + offset for atom in angle) for angle in EXPECTED_ANGLES
+        }
+        expected_dihedrals = EXPECTED_DIHEDRALS | {
+            tuple(atom + offset for atom in dihedral)
+            for dihedral in EXPECTED_DIHEDRALS
+        }
+        expected_pairs = EXPECTED_PAIRS | {
+            tuple(sorted((atom1 + offset, atom2 + offset)))
+            for atom1, atom2 in EXPECTED_PAIRS
+        }
+
+        with TemporaryDirectory() as temporary_directory:
+            itp_path = Path(temporary_directory) / "hlknl.itp"
+            write_synthetic_itp(
+                itp_path,
+                atom_definitions=hlknl_atoms,
+                base_bonds=base_bonds,
+                hydrogen_atoms=hydrogen_atoms,
+            )
+            write_overlapping_gro(itp_path.with_suffix(".gro"), hlknl_atoms)
+
+            first_l4y = SimpleNamespace(resname="L4Y", resid=1, chain="A", type="D")
+            first_l5y = SimpleNamespace(resname="L5Y", resid=2, chain="B", type="D")
+            second_l4y = SimpleNamespace(resname="L4Y", resid=3, chain="A", type="D")
+            second_l5y = SimpleNamespace(resname="L5Y", resid=4, chain="B", type="D")
+            mapped = [
+                ((first_l4y, first_l5y), CROSSLINK_BOND),
+                ((second_l4y, second_l5y), second_bond),
+            ]
+
+            with patch.object(
+                self.amber,
+                "find_atom_indices_for_crosslinks",
+                return_value=mapped,
+            ):
+                self.amber.add_crosslink_topology_to_itp(
+                    str(itp_path),
+                    [(first_l4y, first_l5y), (second_l4y, second_l5y)],
+                    "unused.merge.pdb",
+                )
+
+            output = itp_path.read_text()
+            parsed = self.amber.parse_topology_sections(str(itp_path))
+            proper_rows = [
+                row for row in section_rows(output, "dihedrals") if row[4] == "9"
+            ]
+
+            self.assertIn(list(CROSSLINK_BOND), parsed["bonds"])
+            self.assertIn(list(second_bond), parsed["bonds"])
+            self.assertEqual(
+                {canonical(angle) for angle in parsed["angles"]}, expected_angles
+            )
+            self.assertEqual(
+                {canonical(int(value) for value in row[:4]) for row in proper_rows},
+                expected_dihedrals,
+            )
+            self.assertEqual(
+                {tuple(sorted(pair)) for pair in parsed["pairs"]}, expected_pairs
+            )
             self.assertNotIn("[ exclusions ]", output)
 
 

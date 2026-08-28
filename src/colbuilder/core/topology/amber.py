@@ -1191,7 +1191,15 @@ async def build_amber99(system: System, config: ColbuilderConfig, file_manager: 
     working_dir = Path.cwd()
     copied_ff_dir = working_dir / ff_name
     
-    amber = Amber(system=system, ff=ff)
+    # Keep the established Amber path as the default. BondedAmber is isolated
+    # in a subclass and selected only when explicitly configured.
+    from colbuilder.core.topology.amber_bonded import create_amber
+
+    amber = create_amber(
+        system=system,
+        ff=ff,
+        crosslink_terms=getattr(config, "amber_crosslink_terms", "legacy"),
+    )
     file_manager = file_manager or FileManager(config)
     steps = 3
 
