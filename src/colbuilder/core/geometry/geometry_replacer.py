@@ -871,6 +871,15 @@ class CrosslinkReplacer:
                 LOG.error(f"Chimera Error: {result.stderr}")
                 return False
 
+            # Chimera's PDB writer omits TER records from files modified by
+            # ``swapaa``. ColBuilder relies on those records to preserve the
+            # three chains in each triple helix and the boundaries between
+            # copied molecules. Restore them before any caps are recombined.
+            self._restore_replaced_caps_terminators(
+                replace_file=Path(replace_file_path),
+                type_dir=Path(type_dir_path),
+            )
+
             if getattr(config, "_replacement_verbose", True):
                 LOG.info("Chimera swapaa executed via %s", swapaa_script)
             return True
@@ -878,6 +887,57 @@ class CrosslinkReplacer:
         except Exception as e:
             LOG.error(f"Chimera execution exception: {e}")
             return False
+
+    @staticmethod
+    def _restore_replaced_caps_terminators(
+        replace_file: Path, type_dir: Path
+    ) -> None:
+        """Restore chain-ending TER records stripped by Chimera ``swapaa``."""
+        if not replace_file.exists():
+            return
+
+        replaced_names: Set[str] = set()
+        with replace_file.open("r") as instructions:
+            for line in instructions:
+                parts = line.strip().split()
+                if parts and not parts[0].startswith("#"):
+                    replaced_names.add(parts[0])
+
+        for pdb_name in sorted(replaced_names):
+            pdb_path = type_dir / pdb_name
+            if not pdb_path.exists():
+                LOG.warning("Replaced caps file not found for TER repair: %s", pdb_path)
+                continue
+
+            with pdb_path.open("r") as source:
+                lines = source.readlines()
+
+            header = [line for line in lines if line.startswith("CRYST1")]
+            atoms = [
+                line
+                for line in lines
+                if line.startswith(("ATOM", "HETATM"))
+            ]
+            if not atoms:
+                raise GeometryGenerationError(
+                    message=f"Chimera produced no atoms in {pdb_path}",
+                    error_code="GEO_ERR_004",
+                )
+
+            rebuilt: List[str] = list(header[:1])
+            previous_chain: Optional[str] = None
+            for atom_line in atoms:
+                chain = atom_line[21] if len(atom_line) > 21 else ""
+                if previous_chain is not None and chain != previous_chain:
+                    rebuilt.append("TER\n")
+                if atom_line.startswith("HETATM"):
+                    atom_line = "ATOM  " + atom_line[6:]
+                rebuilt.append(atom_line)
+                previous_chain = chain
+
+            rebuilt.extend(["TER\n", "END\n"])
+            with pdb_path.open("w") as destination:
+                destination.writelines(rebuilt)
 
     # ==================================================================================
     # HELPER METHODS - Ratio-based Replacement Selection  
