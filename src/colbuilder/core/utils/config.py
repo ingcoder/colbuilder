@@ -278,6 +278,14 @@ class ColbuilderConfig(BaseModel):
         default=False, description="Generate topology files"
     )
     force_field: Optional[str] = Field(None, description="Force field to be used")
+    amber_crosslink_terms: Literal["legacy", "bonded"] = Field(
+        default="legacy",
+        description=(
+            "Amber crosslink-term implementation. Use 'legacy' for established "
+            "behavior or 'bonded' for angles, proper dihedrals, and scaled "
+            "1-4 pairs derived from the new crosslink bonds."
+        ),
+    )
     topology_debug: Optional[bool] = Field(
         default=False,
         description="Save all intermediate files used in building topology",

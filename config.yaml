@@ -187,6 +187,9 @@ replace_file: "rattus_norvegicus.pdb"   # PDB containing the crosslinks to repla
 
 force_field: "amber99"    # "amber99" (all-atom) or "martini3" (coarse-grained).
 topology_debug: false     # Save all intermediate topology files.
+# Amber only: "legacy" keeps established behavior; "bonded" generates angles,
+# proper dihedrals, and scaled 1-4 pairs from the new crosslink bonds.
+amber_crosslink_terms: "legacy"
 
 # --- Martini3-specific (ignored for amber99) ---
 # go_epsilon: 9.414       # Go-model epsilon for Martini3 CG parametrization (default 9.414).
