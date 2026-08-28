@@ -331,14 +331,13 @@ async def run_topology_generation(
         if file_manager is None:
             file_manager = FileManager(config)
 
-        # Check for existing cap files from geometry/mixing steps
-        mixing_dir = Path(".tmp") / "mixing_crosslinks"
-        if not mixing_dir.exists():
-            mixing_dir = Path.cwd() / ".tmp" / "mixing_crosslinks"
-
-        geometry_dir = Path(".tmp") / "geometry_gen"
-        if not geometry_dir.exists():
-            geometry_dir = Path.cwd() / ".tmp" / "geometry_gen"
+        # Geometry writes .caps.pdb under config.working_directory/.tmp/geometry_gen
+        # (via FileManager). Looking up Path(".tmp")/geometry_gen would use the
+        # shell's current directory instead. If Colbuilder is launched from another
+        # directory (for example cd /private/tmp), that relative path misses the
+        # real caps and topology falls back to TER-splitting the fibril PDB.
+        mixing_dir = file_manager.mixing_dir
+        geometry_dir = file_manager.geometry_dir
 
         topology_dir_path = file_manager.get_temp_dir("topology_gen")
 
