@@ -1,8 +1,46 @@
-"""Optional bond-derived crosslink terms for Amber topologies.
+"""Optional Amber topology writer that completes a new covalent crosslink.
 
-The legacy :class:`Amber` implementation remains the default. ``BondedAmber``
-overrides only crosslink-term generation and writing, allowing the new behavior
-to be enabled and tested without changing established Amber workflows.
+Purpose
+-------
+After GROMACS ``pdb2gmx`` builds a standard Amber topology, Colbuilder still has
+to add intermolecular collagen crosslinks (for example glucosepane AGS–LGX or
+enzymatic HLKNL L4Y–L5Y). Adding only the new bond is not enough. Atoms next to
+that bond also need:
+
+- **angles** (three atoms in a row: how the junction may bend)
+- **proper dihedrals** (four atoms in a row: how the junction may twist)
+- **scaled 1–4 pairs** (Amber’s reduced nonbonded interaction between the first
+  and last atom of a four-atom bonded path)
+
+Without those terms, the simulation can look stable at first and then fail with
+LINCS constraint errors at the crosslink, especially on hydrogens.
+
+How this differs from the default ``Amber`` class
+-------------------------------------------------
+The default writer in ``amber.py`` is left unchanged and remains the pipeline
+default (``amber_crosslink_terms: "legacy"``). It adds the crosslink bond, then
+only a filtered set of heavy-atom angles and dihedrals, and it uses
+distance-based ``[ exclusions ]`` (atoms close in the coordinate snapshot do not
+interact). That is a workaround and does not match a normal Amber covalent
+junction or the published isolated glucosepane topology.
+
+``BondedAmber`` is an opt-in subclass. Enable it with
+``amber_crosslink_terms: "bonded"``. It still adds the same crosslink bond, then
+walks **who is bonded to whom** and writes every angle, proper torsion, and
+Amber 1–4 pair that the new bond creates. It does not drop hydrogens, does not
+treat ordinary bond-path torsions as impropers, and does not add Cartesian
+exclusions.
+
+Why this is important
+---------------------
+A missing angle or 1–4 pair changes the physical model, not just a file format.
+The incomplete legacy junction was consistent with NVT LINCS failures at
+glucosepane (AGS HO18) and with the same missing-term pattern on HLKNL. This
+module lets that complete junction be tested and used without changing existing
+Amber workflows that still want the old writer.
+
+``create_amber`` at the bottom of this file is the only switch the topology
+pipeline needs: ``"legacy"`` → ``Amber``, ``"bonded"`` → ``BondedAmber``.
 """
 
 import os
@@ -19,12 +57,35 @@ LOG = setup_logger(__name__)
 
 
 class BondedAmber(Amber):
-    """Amber builder that derives crosslink terms from the bonds."""
+    """Amber topology builder that completes a crosslink from its bonded neighbors.
+
+    This class reuses all of the default ``Amber`` machinery (finding crosslink
+    atoms, writing the new bond, merging models, calling GROMACS). It only
+    replaces how extra terms around that bond are chosen and written.
+
+    Use this class when you want the local chemistry of a new covalent
+    crosslink—glucosepane or HLKNL—to follow Amber’s usual bonded rules instead
+    of the default filtered angles plus distance exclusions.
+    """
 
     def parse_topology_sections(
         self, itp_file: str
     ) -> Dict[str, List[List[int]]]:
-        """Parse bonded topology, including scaled 1-4 pairs."""
+        """Read which bonds, 1–4 pairs, angles, and dihedrals already exist.
+
+        GROMACS ITP files are divided into labelled sections. This function
+        opens one of those files and records the atom numbers already listed
+        under bonds, pairs, angles, and dihedrals.
+
+        Why this matters: after the new crosslink bond is inserted, we must not
+        write the same angle or torsion twice. We also need to know which
+        existing dihedrals are *proper* torsions (Amber functions 1, 3, 5, 8,
+        or 9). An *improper* dihedral can use the same four atoms and must not
+        stop us from adding the matching proper torsion.
+
+        Returns a dictionary of lists. If the file cannot be read, the lists
+        are empty and a warning is logged.
+        """
         topology = {
             "bonds": [],
             "pairs": [],
@@ -93,7 +154,21 @@ class BondedAmber(Amber):
         crosslink_bonds: List[Tuple[int, int]],
         connectivity: Dict[int, Set[int]],
     ) -> List[Tuple[int, int, int]]:
-        """Generate every angle containing a new crosslink bond."""
+        """List every three-atom bend that includes a new crosslink bond.
+
+        An angle is three atoms connected in a line, for example neighbor–
+        crosslink-atom–other-crosslink-atom. Once two residues are covalently
+        joined, every such bend at the junction must be present or the
+        geometry is under-defined.
+
+        Unlike the default writer, this includes hydrogen-containing angles and
+        does not throw terms away based on atom names.
+
+        ``crosslink_bonds`` is the list of new two-atom links.
+        ``connectivity`` says, for each atom, which atoms it is bonded to.
+        The result is a sorted list of unique angles; each angle and its
+        reverse (A–B–C vs C–B–A) count as the same term.
+        """
         angles: Set[Tuple[int, int, int]] = set()
 
         def add_angle(angle: Tuple[int, int, int]) -> None:
@@ -115,7 +190,20 @@ class BondedAmber(Amber):
         crosslink_bonds: List[Tuple[int, int]],
         connectivity: Dict[int, Set[int]],
     ) -> List[Tuple[int, int, int, int]]:
-        """Generate every simple four-atom path containing a crosslink bond."""
+        """List every four-atom twist path that includes a new crosslink bond.
+
+        A proper dihedral is four distinct atoms connected in a chain. The new
+        bond can sit in the middle of that chain (neighbor–A–B–neighbor) or at
+        either end (outer–neighbor–A–B or A–B–neighbor–outer). The default
+        writer only kept the middle case and skipped hydrogens. This function
+        keeps all three layouts, including hydrogens.
+
+        Paths that revisit an atom (for example in a ring) are discarded
+        because a proper torsion needs four different atoms. Each path and its
+        reverse are treated as the same term.
+
+        The result is a sorted list of unique four-atom tuples.
+        """
         dihedrals: Set[Tuple[int, int, int, int]] = set()
 
         def add_dihedral(dihedral: Tuple[int, int, int, int]) -> None:
@@ -155,7 +243,23 @@ class BondedAmber(Amber):
         crosslink_dihedrals: List[Tuple[int, int, int, int]],
         connectivity: Dict[int, Set[int]],
     ) -> List[Tuple[int, int]]:
-        """Generate Amber scaled 1-4 pairs introduced by crosslink paths."""
+        """List Amber 1–4 interactions created by the new four-atom paths.
+
+        In Amber, atoms three bonds apart (the first and last atom of a proper
+        dihedral) still interact, but more weakly than a fully nonbonded pair.
+        GROMACS stores those as ``[ pairs ]``. Hydrogen–hydrogen 1–4 pairs are
+        kept, matching standard Amber topologies.
+
+        A pair is skipped if the two endpoints are already only one or two
+        bonds apart through a ring. In that case a 1–4 interaction would be
+        chemically wrong.
+
+        The default writer never wrote these pairs. It used distance-based
+        exclusions instead, which depend on a coordinate snapshot rather than
+        the bonded chemistry.
+
+        The result is a sorted list of unique atom-number pairs.
+        """
         pairs: Set[Tuple[int, int]] = set()
         for atom1, _, _, atom4 in crosslink_dihedrals:
             # Do not add a 1-4 pair if a ring connects the endpoints by only one
@@ -178,7 +282,25 @@ class BondedAmber(Amber):
         crosslink_pairs: List[Tuple[Crosslink, Crosslink]],
         merged_pdb_file: str,
     ) -> None:
-        """Add complete bond-derived terms for each mapped crosslink."""
+        """Write the full local topology for every mapped crosslink into an ITP.
+
+        This is the main entry point used during topology generation. It:
+
+        1. Finds the two atom numbers in the ITP that correspond to each
+           chemical crosslink (for example LGX-CE with AGS-NZ, or L4Y-CE with
+           L5Y-NZ).
+        2. Writes the new covalent bond (same step as the default writer).
+        3. Writes the complete set of angles, proper dihedrals, and 1–4 pairs
+           that that bond creates.
+
+        If some crosslinks cannot be matched to atoms, the failure is logged.
+        If the complete junction cannot be written, the run stops instead of
+        leaving a bond-only topology that can compile but fail later in MD.
+
+        ``itp_file`` is the GROMACS include topology to update.
+        ``crosslink_pairs`` are the chemical residue pairs to connect.
+        ``merged_pdb_file`` is the merged structure used to locate those atoms.
+        """
         if not crosslink_pairs:
             return
 
@@ -260,7 +382,22 @@ class BondedAmber(Amber):
     def _add_bonded_crosslink_terms(
         self, itp_file: str, valid_bond_data: List[Dict]
     ) -> None:
-        """Add complete bond-derived angles, dihedrals, and 1-4 pairs."""
+        """Compute and insert missing angles, proper dihedrals, and 1–4 pairs.
+
+        After the new bonds are already in the ITP, this function:
+
+        1. Reads the current bonded terms.
+        2. Rebuilds the map of which atoms are connected, including the new
+           crosslink bonds.
+        3. Lists every new angle, proper dihedral, and 1–4 pair those bonds
+           create.
+        4. Drops any term that is not a real bonded path, or that is already
+           present (including the reverse order of the same atoms).
+        5. Inserts only the remaining new terms into the ITP text.
+
+        If this step fails, the error is raised to the caller so the pipeline
+        does not continue with an incomplete crosslink.
+        """
         try:
             existing_topology = self.parse_topology_sections(itp_file)
             all_bonds = existing_topology["bonds"].copy()
@@ -361,7 +498,17 @@ class BondedAmber(Amber):
         lines: List[str],
         crosslink_pairs: List[Tuple[int, int]],
     ) -> List[str]:
-        """Add bond-derived Amber scaled 1-4 pairs to topology lines."""
+        """Insert new Amber 1–4 pair lines into the topology text.
+
+        If the file already has a ``[ pairs ]`` section, the new lines are
+        appended at the end of that section so the original ``pdb2gmx`` order
+        is unchanged. If there is no pairs section yet, one is created after
+        ``[ bonds ]``, which is the usual GROMACS order.
+
+        Each pair is written with function type 1 (standard Amber scaled 1–4).
+        Returns the updated list of file lines; nothing is written to disk
+        here.
+        """
         if not crosslink_pairs:
             return lines
 
@@ -406,7 +553,17 @@ class BondedAmber(Amber):
         lines: List[str],
         crosslink_dihedrals: List[Tuple[int, int, int, int]],
     ) -> List[str]:
-        """Add bond-path crosslink dihedrals as Amber proper function 9."""
+        """Insert new proper dihedral lines into the topology text.
+
+        Proper torsions are written with GROMACS function 9, the usual Amber
+        periodic proper. They are never written as function 4 impropers, even
+        if a backbone atom name appears in the path. Impropers are a different
+        chemical term and must not replace a bonded four-atom twist.
+
+        If ``[ dihedrals ]`` already exists, the new lines go at the end of
+        that section. If it does not, the section is created after
+        ``[ angles ]``. Returns the updated list of file lines.
+        """
         if not crosslink_dihedrals:
             return lines
 
@@ -474,7 +631,19 @@ def create_amber(
     ff: Optional[str],
     crosslink_terms: str = "legacy",
 ) -> Amber:
-    """Create the selected Amber implementation."""
+    """Return either the default Amber writer or BondedAmber.
+
+    This is the configuration switch used by topology generation.
+
+    - ``crosslink_terms="legacy"`` (default): unchanged ``Amber`` class.
+      Established workflows keep their current crosslink terms and
+      distance-based exclusions.
+    - ``crosslink_terms="bonded"``: ``BondedAmber``, which writes the full
+      bonded junction (angles, proper dihedrals, and 1–4 pairs).
+
+    ``system`` is the collagen model collection being parameterized.
+    ``ff`` is the force-field name (for example the Amber99 variant string).
+    """
     if crosslink_terms == "bonded":
         return BondedAmber(system=system, ff=ff)
     return Amber(system=system, ff=ff)
